@@ -1,0 +1,12 @@
+smolagents
+streamlit
+ollama
+torch
+jsonref
+langchain
+langchain-ollama
+langchain-chromadb
+chromadb
+langchain-unstructured
+unstructured
+fasttext

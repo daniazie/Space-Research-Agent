@@ -1,8 +1,9 @@
 from dataclasses import dataclass
 from smolagents.models import ChatMessage, MessageRole
 from smolagents.memory import MemoryStep
-
 from typing import Any, Callable, Type, List, Dict, IO, Union
+from io import BytesIO
+import streamlit as st
 
 @dataclass
 class FileUploadStep(MemoryStep):
@@ -15,3 +16,4 @@ class FileUploadStep(MemoryStep):
             content.extend([{'type': 'files', 'document': doc} for doc in self.task_docs])
         
         return [ChatMessage(role=MessageRole.USER, content=content)]
+

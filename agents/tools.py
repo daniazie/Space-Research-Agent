@@ -1,20 +1,21 @@
 from langchain_chroma import Chroma
-from langchain_huggingface import HuggingFaceEmbeddings, HuggingFacePipeline
-from transformers import BitsAndBytesConfig, pipeline
+from langchain_ollama import OllamaEmbeddings, ChatOllama
+from langchain_core.prompts import ChatPromptTemplate, PromptTemplate
 from smolagents import CodeAgent, ToolCallingAgent, WikipediaSearchTool, WebSearchTool, VisitWebpageTool, Tool, tool, TransformersModel, MultiStepAgent
 import fasttext
-import faiss
 from langchain_community.vectorstores import FAISS
 from langchain_core.vectorstores import InMemoryVectorStore
 from langchain_unstructured import UnstructuredLoader
 from unstructured.cleaners.core import clean_extra_whitespace
 from huggingface_hub import hf_hub_download
-from typing_extensions import List, Union, Optional, IO
+from typing import IO, List, Union, Optional, Any
+# from typing_extensions import List, Union, Optional, IO
 from io import StringIO
+import ollama
 import torch
 import gc
 
-embeddings = HuggingFaceEmbeddings(model_name="sentence-transformers/all-MiniLM-L6-v2")
+embeddings = OllamaEmbeddings(model='all-minilm:33m')
 
 class InMemoryRetrieverTool(Tool):
     name = "inmemory_retriever"
@@ -24,31 +25,35 @@ class InMemoryRetrieverTool(Tool):
        "query": {
           "type": "string",
           "description": "The query to perform. This should be semantically close to the query. Use the affirmative form rather than a question.",
+       },
+       "documents": {
+          "type": "any",
+          "description": "Document to be uploaded to vector database."
        }
     }
 
     output_type = "string"
 
-    def __init__(self, docs: Union[List[IO[bytes]], IO[bytes]], **kwargs):
- 
-        self.loader = UnstructuredLoader(file=docs, post_processors=[clean_extra_whitespace], chunking_strategy='by_title', max_characters=1000000,)
-
-        docs = self.loader.load()
-
+    def __init__(self, **kwargs):
         self.vector_store = InMemoryVectorStore(embeddings)
-        self.vector_store.add_documents(docs)
-        self.retriever = self.vector_store.as_retriever(search_type='mmr', k=10)
 
-    def forward(self, query: str) -> str:
-       
-       outputs = self.retriever.invoke(query)
+    def forward(self, query: str, documents: Any) -> str:
+        if documents:
+            self.loader = UnstructuredLoader(file=documents, post_processors=[clean_extra_whitespace], chunking_strategy='by_title', max_characters=2048,)
 
-       return "\nRetrieved documents:\n" + "".join(
-            [
-                f"\n\n===== Document {str(i)} =====\n" + doc.page_content
-                for i, doc in enumerate(outputs)
-            ]
-        )
+            docs = self.loader.load()
+            
+            self.vector_store.add_documents(docs)
+            self.retriever = self.vector_store.as_retriever(search_type='mmr', k=10)
+
+            outputs = self.retriever.invoke(query)
+
+            return "\nRetrieved documents:\n" + "".join(
+                    [
+                        f"\n\n===== Document {str(i)} =====\n" + doc.page_content
+                        for i, doc in enumerate(outputs)
+                    ]
+                )
 
 
 class ResearchDBRetrieverTool(Tool):
@@ -69,45 +74,8 @@ class ResearchDBRetrieverTool(Tool):
 
         self.retriever = Chroma(
             embedding_function=embeddings,
-            persist_directory="space_agent/space_db",
+            persist_directory="./space_db",
             collection_name='literature'
-        ).as_retriever(search_type='mmr', k=10)
-
-    def forward(self, query: str) -> str:
-        """Execute the retrieval based on the provided query."""
-
-        assert isinstance(query, str), "Your search query must be a string."
-
-        docs = self.retriever.invoke(query)
-
-        return "\nRetrieved documents:\n" + "".join(
-            [
-                f"\n\n===== Document {str(i)} =====\n" + doc.page_content
-                for i, doc in enumerate(docs)
-            ]
-        )
-    
-
-class TextbookRetrieverTool(Tool):
-    name = 'textbook_retriever'
-    description = "Uses semantic search to retrieve parts of textbooks that could be most relevant to answer your query."
-
-    inputs = {
-        "query": {
-            "type": "string",
-            "description": "The query to perform. This should be semantically close to your target documents. Use the affirmative form rather than a question.",
-        }
-    }
-
-    output_type = "string"
-
-    def __init__(self, **kwargs):
-        super().__init__(**kwargs)
-
-        self.retriever = Chroma(
-            embedding_function=embeddings,
-            persist_directory="space_agent/space_db",
-            collection_name='textbooks'
         ).as_retriever(search_type='mmr', k=10)
 
     def forward(self, query: str) -> str:
@@ -129,39 +97,41 @@ class LitUploaderTool(Tool):
     description = "Uploads a file to the vector database"
     
     inputs = {
-       "document": {
-          "type": "string",
+       "documents": {
+          "type": "any",
           "description": "Document to be uploaded to vector database."
        }
     }
 
     output_schema = {
        "type": "string",
-       "enum": ['Success', 'Failure']
+       "enum": ['Successfully stored {} file(s).', 'Saving failed.']
     }
 
     output_type = "string"
 
-    def __init__(self, docs: Union[List[IO[bytes]], IO[bytes]] | None = None, **kwargs):
+    def __init__(self, **kwargs):
         self.vector_store = Chroma(
             embedding_function=embeddings,
-            persist_directory="space_agent/space_db",
+            persist_directory="./space_db",
             collection_name='literature'
        )
 
-        self.loader = UnstructuredLoader(file=docs, post_processors=[clean_extra_whitespace], chunking_strategy='by_title', max_characters=1000000,)
-
-    def forward(self, query: str = None) -> str:
-        docs = []
-        
-        docs = self.loader.load()
-
-        ids = list(map(lambda doc: self.vector_store.add_documents(doc), docs))
-
-        if ids:
-           return 'Success'
+    def forward(self, documents: Any) -> str:
+        if isinstance(documents, list):
+            self.num_docs = len(documents)
         else:
-           return 'Failure'
+            self.num_docs = 1        
+        loader = UnstructuredLoader(file=documents, post_processors=[clean_extra_whitespace], chunking_strategy='by_title', max_characters=2048,)
+        documents = []
+        for chunk in loader.lazy_load():
+            documents.append(chunk)
+
+        self.ids = self.vector_store.add_documents(documents)
+        if self.ids:
+           return 'Successfully stored {} file(s).'.format(self.num_docs)
+        else:
+           return 'Saving failed.'
 
 
 
@@ -224,18 +194,7 @@ class TranslatorTool(Tool):
     output_type = "string"
 
     def __init__(self, **kwargs):
-
-        pipe = pipeline(
-            'translation',
-            model='ModelSpace/GemmaX2-28-2B-v0.1',
-            #return_full_text=False,
-            dtype=torch.bfloat16,
-            max_length=2048,
-            device_map='auto'
-        )
-
-        self.model = HuggingFacePipeline(pipeline=pipe)
-
+        self.model = ChatOllama(model='gemma3:4b-cloud', base_url='https://ollama.com')
         super().__init__(**kwargs)
 
     def forward(self, text: str, src_lang: str, tgt_lang: str) -> str:
@@ -248,7 +207,45 @@ class TranslatorTool(Tool):
         else:
           tgt_lang = 'English'
 
-        text = "Translate the following text from {} to {}: ".format(src_lang, tgt_lang) + text
-        translation = self.model.invoke(text)
+        prompt = "Translate the following text from {src} to {tgt}:\n{src}: {text}\n{tgt}: ".format(src=src_lang, text=text, tgt=tgt_lang)
+        translation = self.model.invoke(prompt)
 
         return translation
+    
+class WriterTool(Tool):
+    name = "writer_tool"
+    description = "Converts JSON dictionary to human-readable report, formatted in Markdown."
+
+    inputs = {
+        "sys_prompt": {
+           "type": "string",
+           "description": "System prompt for report generation."
+        },
+        "query_results": {
+            "type": "object",
+            "description": "Dictionary to transform to Markdown."
+        }
+    }
+
+    output_type = "string"
+
+    def __init__(self, **kwargs):
+        self.model = ChatOllama(model='gemma3:4b-cloud', base_url='https://ollama.com')
+        super().__init__(**kwargs)
+
+    def forward(self, sys_prompt: str, query_results: dict) -> str:
+        """Transform dict to report"""
+
+        prompt = ChatPromptTemplate.from_messages(
+           [
+              ("system", sys_prompt),
+              ("human", "{}")
+           ]
+        )
+
+        query = str(query_results)
+
+        chain = prompt | self.model
+
+        report = chain.invoke(query)
+        return report
